@@ -1,0 +1,10 @@
+{
+  "description": "Monitor and manage air quality exposure in real-time with alerts and health insights, helping users protect their health based on local PM2.5 data.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
