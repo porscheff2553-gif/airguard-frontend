@@ -1,6 +1,6 @@
 # AirGuard
 
-AirGuard is a mobile-first web app for tracking personal exposure to fine particulate matter (PM2.5). It is designed around a companion wristband, the AirBand Pro, and estimates how much PM2.5 you have inhaled by combining air quality with your heart rate and activity level.
+AirGuard (BKK) is a mobile-first web app for tracking personal exposure to fine particulate matter (PM2.5). It is designed around a companion wristband, the AirBand Pro, and estimates how much PM2.5 you have inhaled by combining air quality with your heart rate and activity level.
 
 > **Status: front-end prototype.** All readings, history and alerts are simulated or hard-coded. There is no backend, real authentication, Bluetooth connection or live air quality feed yet. The app is not a medical device, so don't use it for health decisions.
 
