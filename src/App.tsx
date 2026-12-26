@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import {
   AreaChart, Area,
   BarChart, Bar,
@@ -6,13 +6,16 @@ import {
   CartesianGrid, Tooltip,
   ResponsiveContainer, ReferenceLine, Cell,
 } from "recharts";
+import {
+  authenticate, errorMessage, getMe, hasToken, patchProfile, patchSettings,
+  setSessionExpiredHandler, setToken, useApi,
+} from "./api";
+import type {
+  AlertHaptic, AlertItem, AqiLevel, DashboardData, DaySummary, HourPoint, Me, Sensitivity, Settings, Units,
+} from "./api";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 type Screen = "dashboard" | "history" | "alerts" | "health" | "device";
-type AqiLevel = "good" | "moderate" | "sensitive" | "unhealthy" | "very-unhealthy" | "hazardous";
-type ActivityLevel = "resting" | "light" | "moderate" | "intense";
-type Sensitivity = "conservative" | "standard" | "relaxed";
-type AlertHaptic = "vibration" | "led" | "both";
 type PersonalProfile = { age: string; outdoorHours: string };
 
 // ── AQI palette ────────────────────────────────────────────────────────────
@@ -31,36 +34,14 @@ const SENSITIVITY_THRESHOLDS: Record<Sensitivity, number> = {
   relaxed: 55.4,
 };
 
-const BREATHING_RATES: Record<ActivityLevel, number> = {
-  resting: 7.5, light: 15, moderate: 30, intense: 50,
-};
-const ACTIVITY_HR: Record<ActivityLevel, [number, number]> = {
-  resting: [50, 70], light: [71, 100], moderate: [101, 140], intense: [141, 190],
-};
-
 const SAFE_DAILY_DOSE = 252; // µg, based on WHO 24h guideline @ resting
-const PROFILE_STORAGE_KEY = "airguard-personal-profile";
-
-function loadPersonalProfile(): PersonalProfile {
-  try {
-    const saved = localStorage.getItem(PROFILE_STORAGE_KEY);
-    if (saved) {
-      const profile = JSON.parse(saved) as Partial<PersonalProfile>;
-      return {
-        age: typeof profile.age === "string" ? profile.age : "34",
-        outdoorHours: typeof profile.outdoorHours === "string" ? profile.outdoorHours : "4",
-      };
-    }
-  } catch {
-    // Use defaults when saved profile data is unavailable or malformed.
-  }
-  return { age: "34", outdoorHours: "4" };
-}
+const POLL_MS = 15_000;
+const LIVE_WINDOW_MS = 10 * 60_000; // a reading older than this is no longer "live"
 
 function calculateMaxDailyDose(profile: PersonalProfile): number | null {
   const age = Number(profile.age);
   const outdoorHours = Number(profile.outdoorHours);
-  if (!Number.isFinite(age) || age < 1 || age > 120 || !Number.isFinite(outdoorHours) || outdoorHours < 0 || outdoorHours > 24) {
+  if (!Number.isInteger(age) || age < 1 || age > 120 || !profile.outdoorHours.trim() || !Number.isFinite(outdoorHours) || outdoorHours < 0 || outdoorHours > 24) {
     return null;
   }
 
@@ -71,14 +52,14 @@ function calculateMaxDailyDose(profile: PersonalProfile): number | null {
 function getAqi(pm25: number) {
   return AQI.find((t) => pm25 <= t.max) ?? AQI[AQI.length - 1];
 }
-function hrToActivity(hr: number): ActivityLevel {
-  for (const [lvl, [mn, mx]] of Object.entries(ACTIVITY_HR) as [ActivityLevel, [number, number]][]) {
-    if (hr >= mn && hr <= mx) return lvl;
-  }
-  return "intense";
+function isLive(recordedAt: string) {
+  return Date.now() - Date.parse(recordedAt) < LIVE_WINDOW_MS;
 }
-function doseRate(pm25: number, act: ActivityLevel) {
-  return +(pm25 * BREATHING_RATES[act] * 0.001 * 0.7).toFixed(3);
+function formatAge(recordedAt: string) {
+  const minutes = Math.max(0, Math.round((Date.now() - Date.parse(recordedAt)) / 60_000));
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 48 * 60) return `${Math.round(minutes / 60)}h ago`;
+  return `${Math.round(minutes / 1440)}d ago`;
 }
 function formatTimeOfDay(hour: string) {
   const value = Number(hour.split(":")[0]);
@@ -86,35 +67,6 @@ function formatTimeOfDay(hour: string) {
   if (value === 12) return "12 PM";
   return `${value % 12} ${value < 12 ? "AM" : "PM"}`;
 }
-
-// ── Seed data ──────────────────────────────────────────────────────────────
-function makeHourly(day: number): { hour: string; pm25: number }[] {
-  const seed = day * 13;
-  return Array.from({ length: 24 }, (_, h) => {
-    const rush = (h >= 7 && h <= 9) || (h >= 17 && h <= 19);
-    const base = rush ? 45 + ((seed + h) % 30) : h < 5 ? 8 + ((seed + h) % 6) : 18 + ((seed + h) % 18);
-    return { hour: `${String(h).padStart(2, "0")}:00`, pm25: +Math.min(140, Math.max(3, base)).toFixed(1) };
-  });
-}
-
-const WEEK_DATA = [
-  { day: "Mon", avg: 19.4, peak: 48, hourly: makeHourly(0) },
-  { day: "Tue", avg: 24.1, peak: 67, hourly: makeHourly(1) },
-  { day: "Wed", avg: 31.8, peak: 89, hourly: makeHourly(2) },
-  { day: "Thu", avg: 14.2, peak: 28, hourly: makeHourly(3) },
-  { day: "Fri", avg: 41.5, peak: 115, hourly: makeHourly(4) },
-  { day: "Sat", avg: 11.8, peak: 22, hourly: makeHourly(5) },
-  { day: "Sun", avg: 17.3, peak: 36, hourly: makeHourly(6) },
-];
-
-const ALERT_LOG = [
-  { id: 1, timestamp: "2:47 PM",  date: "Today",     pm25: 62.1, reason: "Exposure exceeded standard threshold",     level: "unhealthy" as AqiLevel },
-  { id: 2, timestamp: "8:14 AM",  date: "Today",     pm25: 47.3, reason: "Unhealthy threshold reached",               level: "sensitive" as AqiLevel },
-  { id: 3, timestamp: "6:02 PM",  date: "Yesterday", pm25: 89.4, reason: "Unhealthy level — move indoors recommended", level: "unhealthy" as AqiLevel },
-  { id: 4, timestamp: "7:55 AM",  date: "Yesterday", pm25: 38.2, reason: "Morning commute spike detected",             level: "moderate" as AqiLevel },
-  { id: 5, timestamp: "5:30 PM",  date: "Friday",    pm25: 115,  reason: "High traffic corridor — wristband notified", level: "very-unhealthy" as AqiLevel },
-  { id: 6, timestamp: "8:01 AM",  date: "Friday",    pm25: 44.1, reason: "Unhealthy threshold reached",                 level: "sensitive" as AqiLevel },
-];
 
 // ── Shared UI atoms ────────────────────────────────────────────────────────
 function AqiBadge({ aqi, size = "sm" }: { aqi: ReturnType<typeof getAqi>; size?: "sm" | "md" }) {
@@ -125,6 +77,22 @@ function AqiBadge({ aqi, size = "sm" }: { aqi: ReturnType<typeof getAqi>; size?:
     >
       {aqi.label}
     </span>
+  );
+}
+
+function StatusCard({ message, onRetry }: { message: string; onRetry?: () => void }) {
+  return (
+    <div
+      className="rounded-2xl p-5 text-center"
+      style={{ background: "#fff", boxShadow: "0 1px 3px rgba(0,0,0,.07), 0 0 0 1px rgba(0,0,0,.05)" }}
+    >
+      <p className="text-sm" style={{ color: "#64748b" }}>{message}</p>
+      {onRetry && (
+        <button onClick={onRetry} className="mt-3 text-sm font-semibold" style={{ color: "#0891b2" }}>
+          Try again
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -165,7 +133,8 @@ function ExposureTooltip({
 }
 
 // ── Exposure Ring ──────────────────────────────────────────────────────────
-function ExposureRing({ cumDose, aqi, maxDailyDose }: { cumDose: number; aqi: ReturnType<typeof getAqi>; maxDailyDose: number }) {
+function ExposureRing({ exposure, doseRate }: { exposure: DashboardData["exposure"]; doseRate: number | null }) {
+  const { cumDose, maxDailyDose, remaining, activeHours } = exposure;
   const r = 52;
   const cx = 64;
   const circumference = 2 * Math.PI * r;
@@ -222,9 +191,9 @@ function ExposureRing({ cumDose, aqi, maxDailyDose }: { cumDose: number; aqi: Re
         {/* legend */}
         <div className="flex-1 space-y-2.5">
           {[
-            { label: "Dose rate", value: `${doseRate(14.2, "resting").toFixed(2)} µg/min` },
-            { label: "Active hrs", value: "6.5 h" },
-            { label: "Remaining", value: `${Math.max(0, maxDailyDose - cumDose).toFixed(0)} µg` },
+            { label: "Dose rate", value: doseRate !== null ? `${doseRate.toFixed(2)} µg/min` : "—" },
+            { label: "Active hrs", value: `${activeHours.toFixed(1)} h` },
+            { label: "Remaining", value: `${remaining.toFixed(0)} µg` },
           ].map(({ label, value }) => (
             <div key={label}>
               <p className="text-xs" style={{ color: "#94a3b8" }}>{label}</p>
@@ -239,12 +208,13 @@ function ExposureRing({ cumDose, aqi, maxDailyDose }: { cumDose: number; aqi: Re
 
 // ── Dashboard ──────────────────────────────────────────────────────────────
 function Dashboard({
-  pm25, hr, cumDose, btConnected, userName, maxDailyDose,
+  data, btConnected, userName,
 }: {
-  pm25: number; hr: number; cumDose: number; btConnected: boolean; userName: string; maxDailyDose: number;
+  data: DashboardData; btConnected: boolean; userName: string;
 }) {
-  const aqi = getAqi(pm25);
-  const act = hrToActivity(hr);
+  const { current, exposure, hourly } = data;
+  const aqi = getAqi(current?.pm25 ?? 0);
+  const live = current !== null && isLive(current.recordedAt);
 
   const recommendations: Record<AqiLevel, { icon: string; text: string; action: string }> = {
     good: { icon: "✅", text: "Air quality is good.", action: "Enjoy outdoor activity freely — no action needed." },
@@ -273,7 +243,7 @@ function Dashboard({
           <svg width="14" height="14" viewBox="0 0 24 24" fill="#64748b">
             <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z" />
           </svg>
-          <span className="text-sm font-medium" style={{ color: "#475569" }}>Mission District, SF</span>
+          <span className="text-sm font-medium" style={{ color: "#475569" }}>{current?.location ?? "Location unavailable"}</span>
         </div>
         <div
           className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium"
@@ -290,7 +260,10 @@ function Dashboard({
       </div>
 
       {/* Big PM2.5 card */}
-      <div
+      {!current && (
+        <StatusCard message="No readings yet. Your air quality will appear here once your wristband sends its first reading." />
+      )}
+      {current && <div
         className="rounded-2xl p-5 slide-up"
         style={{ background: aqi.bg, boxShadow: "0 1px 3px rgba(0,0,0,.08), 0 0 0 1px rgba(0,0,0,.05)" }}
       >
@@ -301,7 +274,7 @@ function Dashboard({
             </p>
             <div className="flex items-end gap-2 mt-1">
               <span className="font-display font-bold" style={{ fontSize: "4.5rem", lineHeight: 1, color: aqi.color }}>
-                {pm25.toFixed(1)}
+                {current.pm25.toFixed(1)}
               </span>
               <span className="font-display font-medium text-lg pb-2" style={{ color: aqi.color + "aa" }}>
                 µg/m³
@@ -312,13 +285,13 @@ function Dashboard({
           {/* live pulse */}
           <div className="flex flex-col items-center gap-1 mt-1">
             <div className="relative flex items-center justify-center w-10 h-10">
-              <div className="live-dot w-3 h-3 rounded-full" style={{ background: aqi.color }} />
-              <div
+              <div className={`${live ? "live-dot " : ""}w-3 h-3 rounded-full`} style={{ background: aqi.color }} />
+              {live && <div
                 className="absolute w-10 h-10 rounded-full opacity-20"
                 style={{ background: aqi.color, animation: "blink 1.8s ease-in-out infinite" }}
-              />
+              />}
             </div>
-            <span className="text-xs font-medium" style={{ color: aqi.text }}>LIVE</span>
+            <span className="text-xs font-medium" style={{ color: aqi.text }}>{live ? "LIVE" : formatAge(current.recordedAt)}</span>
           </div>
         </div>
 
@@ -339,17 +312,17 @@ function Dashboard({
             </div>
           </div>
         </div>
-      </div>
+      </div>}
 
       {/* Exposure ring */}
-      <ExposureRing cumDose={cumDose} aqi={aqi} maxDailyDose={maxDailyDose} />
+      <ExposureRing exposure={exposure} doseRate={current?.doseRate ?? null} />
 
       {/* Stats row */}
       <div className="grid grid-cols-3 gap-3">
         {[
-          { label: "Heart Rate", value: `${hr}`, unit: "BPM", icon: "❤️" },
-          { label: "Activity", value: act.charAt(0).toUpperCase() + act.slice(1), unit: "", icon: "🏃" },
-          { label: "Dose Rate", value: doseRate(pm25, act).toFixed(2), unit: "µg/min", icon: "💨" },
+          { label: "Heart Rate", value: `${current?.heartRate ?? "—"}`, unit: "BPM", icon: "❤️" },
+          { label: "Activity", value: current?.heartRate != null ? current.activity.charAt(0).toUpperCase() + current.activity.slice(1) : "—", unit: "", icon: "🏃" },
+          { label: "Dose Rate", value: current ? current.doseRate.toFixed(2) : "—", unit: "µg/min", icon: "💨" },
         ].map(({ label, value, unit, icon }) => (
           <div
             key={label}
@@ -383,7 +356,7 @@ function Dashboard({
           <span className="font-mono text-xs" style={{ color: "#94a3b8" }}>µg/m³</span>
         </div>
         <ResponsiveContainer width="100%" height={190}>
-          <AreaChart data={WEEK_DATA[5].hourly} margin={{ top: 8, right: 4, left: -12, bottom: 0 }}>
+          <AreaChart data={hourly} margin={{ top: 8, right: 4, left: -12, bottom: 0 }}>
             <defs>
               <linearGradient id="g1" x1="0" y1="0" x2="0" y2="1">
                 <stop offset="5%" stopColor={aqi.color} stopOpacity={0.15} />
@@ -401,8 +374,7 @@ function Dashboard({
               minTickGap={12}
             />
             <YAxis
-              domain={[0, 80]}
-              ticks={[0, 20, 40, 60, 80]}
+              domain={[0, (max: number) => Math.max(80, Math.ceil(max / 20) * 20)]}
               tick={{ fontSize: 10, fill: "#94a3b8", fontFamily: "DM Mono" }}
               tickLine={false}
               axisLine={false}
@@ -419,7 +391,7 @@ function Dashboard({
               stroke={aqi.color}
               strokeWidth={2.5}
               fill="url(#g1)"
-              dot={false}
+              dot={{ r: 2, fill: aqi.color, strokeWidth: 0 }}
               activeDot={{ r: 4, fill: aqi.color, stroke: "#fff", strokeWidth: 2 }}
             />
           </AreaChart>
@@ -430,11 +402,15 @@ function Dashboard({
 }
 
 // ── History ────────────────────────────────────────────────────────────────
-function HistoryScreen() {
+function HistoryScreen({ refreshKey }: { refreshKey: unknown }) {
+  const week = useApi<DaySummary[]>("/history/7d", { refreshKey });
+  const last24h = useApi<HourPoint[]>("/history/24h", { refreshKey });
   const [view, setView] = useState<"24h" | "7d">("7d");
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
 
-  const selectedDayData = selectedDay !== null ? WEEK_DATA[selectedDay] : null;
+  const days = week.data;
+  const selectedDayData = days && selectedDay !== null ? days[selectedDay] : null;
+  const selectedColor = selectedDayData?.avg != null ? getAqi(selectedDayData.avg).color : "#94a3b8";
 
   const CustomTooltip = ({ active, payload, label }: {active?: boolean; payload?: {value: number}[]; label?: string}) => {
     if (!active || !payload?.length) return null;
@@ -477,7 +453,11 @@ function HistoryScreen() {
         </div>
       </div>
 
-      {view === "7d" && (
+      {view === "7d" && !days && (
+        <StatusCard message={week.error ?? "Loading…"} onRetry={week.error ? week.reload : undefined} />
+      )}
+
+      {view === "7d" && days && (
         <>
           {/* 7-day bar chart */}
           <div
@@ -487,23 +467,23 @@ function HistoryScreen() {
             <p className="text-xs font-medium tracking-wide uppercase mb-1" style={{ color: "#94a3b8" }}>7-Day Average PM2.5</p>
             <p className="text-xs mb-4" style={{ color: "#cbd5e1" }}>Tap a day to see hourly breakdown</p>
             <ResponsiveContainer width="100%" height={160}>
-              <BarChart data={WEEK_DATA} margin={{ top: 4, right: 0, left: -24, bottom: 0 }} barCategoryGap="30%"
-                onClick={(d) => {
-                  if (d?.activeTooltipIndex != null) {
-                    setSelectedDay(d.activeTooltipIndex === selectedDay ? null : d.activeTooltipIndex);
-                  }
-                }}
-              >
+              <BarChart data={days} margin={{ top: 4, right: 0, left: -24, bottom: 0 }} barCategoryGap="30%">
                 <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
                 <XAxis dataKey="day" tick={{ fontSize: 11, fill: "#94a3b8", fontFamily: "Inter" }} tickLine={false} axisLine={false} />
                 <YAxis tick={{ fontSize: 10, fill: "#94a3b8", fontFamily: "DM Mono" }} tickLine={false} axisLine={false} />
                 <ReferenceLine y={35.4} stroke="#d97706" strokeDasharray="4 2" strokeOpacity={0.6} />
                 <Tooltip content={<CustomTooltip />} cursor={{ fill: "#f8fafc" }} />
-                <Bar dataKey="avg" radius={[6, 6, 0, 0]}>
-                  {WEEK_DATA.map((d, i) => (
+                {/* The transparent background makes the whole column tappable, not just the bar. */}
+                <Bar
+                  dataKey="avg"
+                  radius={[6, 6, 0, 0]}
+                  background={{ fill: "transparent" }}
+                  onClick={(_, index) => setSelectedDay(selectedDay === index ? null : index)}
+                >
+                  {days.map((d, i) => (
                     <Cell
                       key={i}
-                      fill={getAqi(d.avg).color}
+                      fill={d.avg !== null ? getAqi(d.avg).color : "#e2e8f0"}
                       fillOpacity={selectedDay === null || selectedDay === i ? 1 : 0.3}
                     />
                   ))}
@@ -526,23 +506,23 @@ function HistoryScreen() {
               <span className="text-center">Peak</span>
               <span className="text-right">Level</span>
             </div>
-            {WEEK_DATA.map((d, i) => {
-              const aqi = getAqi(d.avg);
+            {days.map((d, i) => {
+              const aqi = d.avg !== null ? getAqi(d.avg) : null;
               return (
                 <button
-                  key={d.day}
+                  key={d.date}
                   className="w-full grid grid-cols-4 px-4 py-3 items-center text-sm transition-colors"
                   style={{
-                    borderBottom: i < WEEK_DATA.length - 1 ? "1px solid #f8fafc" : "none",
-                    background: selectedDay === i ? aqi.bg : "transparent",
+                    borderBottom: i < days.length - 1 ? "1px solid #f8fafc" : "none",
+                    background: selectedDay === i ? aqi?.bg ?? "#f1f5f9" : "transparent",
                   }}
                   onClick={() => setSelectedDay(selectedDay === i ? null : i)}
                 >
                   <span className="font-semibold text-left" style={{ color: "#0f172a" }}>{d.day}</span>
-                  <span className="font-display font-bold text-center" style={{ color: aqi.color }}>{d.avg}</span>
-                  <span className="font-mono text-xs text-center" style={{ color: "#64748b" }}>{d.peak}</span>
+                  <span className="font-display font-bold text-center" style={{ color: aqi?.color ?? "#94a3b8" }}>{d.avg ?? "—"}</span>
+                  <span className="font-mono text-xs text-center" style={{ color: "#64748b" }}>{d.peak ?? "—"}</span>
                   <div className="flex justify-end">
-                    <AqiBadge aqi={aqi} />
+                    {aqi ? <AqiBadge aqi={aqi} /> : <span className="text-xs" style={{ color: "#94a3b8" }}>No data</span>}
                   </div>
                 </button>
               );
@@ -558,25 +538,25 @@ function HistoryScreen() {
               <div className="flex items-center justify-between mb-4">
                 <p className="font-semibold" style={{ color: "#0f172a" }}>{selectedDayData.day} — Hourly</p>
                 <span className="font-mono text-xs px-2 py-0.5 rounded-lg" style={{ background: "#f1f5f9", color: "#64748b" }}>
-                  Peak: {selectedDayData.peak} µg/m³
+                  {selectedDayData.peak !== null ? `Peak: ${selectedDayData.peak} µg/m³` : "No data"}
                 </span>
               </div>
               <ResponsiveContainer width="100%" height={140}>
                 <AreaChart data={selectedDayData.hourly} margin={{ top: 4, right: 0, left: -24, bottom: 0 }}>
                   <defs>
                     <linearGradient id="g2" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor={getAqi(selectedDayData.avg).color} stopOpacity={0.15} />
-                      <stop offset="95%" stopColor={getAqi(selectedDayData.avg).color} stopOpacity={0} />
+                      <stop offset="5%" stopColor={selectedColor} stopOpacity={0.15} />
+                      <stop offset="95%" stopColor={selectedColor} stopOpacity={0} />
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
                   <XAxis dataKey="hour" tick={{ fontSize: 9, fill: "#94a3b8", fontFamily: "DM Mono" }} tickLine={false} axisLine={false} interval={5} />
                   <YAxis tick={{ fontSize: 9, fill: "#94a3b8", fontFamily: "DM Mono" }} tickLine={false} axisLine={false} />
                   <ReferenceLine y={35.4} stroke="#d97706" strokeDasharray="3 2" strokeOpacity={0.6} />
-                  <ReferenceLine y={selectedDayData.peak} stroke={getAqi(selectedDayData.peak).color} strokeDasharray="3 2" strokeOpacity={0.5}
-                    label={{ value: "Peak", fontSize: 9, fill: getAqi(selectedDayData.peak).color, fontFamily: "DM Mono" }} />
+                  {selectedDayData.peak !== null && <ReferenceLine y={selectedDayData.peak} stroke={getAqi(selectedDayData.peak).color} strokeDasharray="3 2" strokeOpacity={0.5}
+                    label={{ value: "Peak", fontSize: 9, fill: getAqi(selectedDayData.peak).color, fontFamily: "DM Mono" }} />}
                   <Tooltip content={<CustomTooltip />} />
-                  <Area type="monotone" dataKey="pm25" stroke={getAqi(selectedDayData.avg).color} strokeWidth={2} fill="url(#g2)" dot={false} />
+                  <Area type="monotone" dataKey="pm25" stroke={selectedColor} strokeWidth={2} fill="url(#g2)" dot={{ r: 2, fill: selectedColor, strokeWidth: 0 }} />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
@@ -584,7 +564,11 @@ function HistoryScreen() {
         </>
       )}
 
-      {view === "24h" && (
+      {view === "24h" && !last24h.data && (
+        <StatusCard message={last24h.error ?? "Loading…"} onRetry={last24h.error ? last24h.reload : undefined} />
+      )}
+
+      {view === "24h" && last24h.data && (
         <div
           className="rounded-2xl p-4"
           style={{ background: "#fff", boxShadow: "0 1px 3px rgba(0,0,0,.07), 0 0 0 1px rgba(0,0,0,.05)" }}
@@ -593,7 +577,7 @@ function HistoryScreen() {
             Last 24 Hours — Hourly PM2.5
           </p>
           <ResponsiveContainer width="100%" height={200}>
-            <AreaChart data={WEEK_DATA[4].hourly} margin={{ top: 4, right: 0, left: -24, bottom: 0 }}>
+            <AreaChart data={last24h.data} margin={{ top: 4, right: 0, left: -24, bottom: 0 }}>
               <defs>
                 <linearGradient id="g24" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="#dc2626" stopOpacity={0.12} />
@@ -608,7 +592,7 @@ function HistoryScreen() {
               <ReferenceLine y={55.4} stroke="#dc2626" strokeDasharray="3 2" strokeOpacity={0.7}
                 label={{ value: "55 Unhealthy", fontSize: 9, fill: "#dc2626", fontFamily: "DM Mono", position: "insideTopLeft" }} />
               <Tooltip content={<CustomTooltip />} />
-              <Area type="monotone" dataKey="pm25" stroke="#dc2626" strokeWidth={2} fill="url(#g24)" dot={false} />
+              <Area type="monotone" dataKey="pm25" stroke="#dc2626" strokeWidth={2} fill="url(#g24)" dot={{ r: 2, fill: "#dc2626", strokeWidth: 0 }} />
             </AreaChart>
           </ResponsiveContainer>
         </div>
@@ -618,7 +602,10 @@ function HistoryScreen() {
 }
 
 // ── Alerts ─────────────────────────────────────────────────────────────────
-function AlertsScreen({ sensitivity, setSensitivity }: { sensitivity: Sensitivity; setSensitivity: (s: Sensitivity) => void }) {
+function AlertsScreen({ sensitivity, setSensitivity, refreshKey }: { sensitivity: Sensitivity; setSensitivity: (s: Sensitivity) => void; refreshKey: unknown }) {
+  const log = useApi<{ items: AlertItem[] }>("/alerts", { refreshKey });
+  const alerts = log.data?.items;
+
   return (
     <div className="flex-1 overflow-y-auto pb-24 px-4 pt-4 space-y-4">
       <div>
@@ -660,17 +647,21 @@ function AlertsScreen({ sensitivity, setSensitivity }: { sensitivity: Sensitivit
       {/* log */}
       <div>
         <p className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: "#94a3b8" }}>Alert Log</p>
-        <div
+        {!alerts && <StatusCard message={log.error ?? "Loading…"} onRetry={log.error ? log.reload : undefined} />}
+        {alerts?.length === 0 && (
+          <StatusCard message="No alerts yet. You'll see one here when PM2.5 goes above your threshold." />
+        )}
+        {alerts && alerts.length > 0 && <div
           className="rounded-2xl overflow-hidden"
           style={{ background: "#fff", boxShadow: "0 1px 3px rgba(0,0,0,.07), 0 0 0 1px rgba(0,0,0,.05)" }}
         >
-          {ALERT_LOG.map((a, i) => {
+          {alerts.map((a, i) => {
             const aqi = getAqi(a.pm25);
             return (
               <div
                 key={a.id}
                 className="flex items-start gap-3 px-4 py-3.5"
-                style={{ borderBottom: i < ALERT_LOG.length - 1 ? "1px solid #f8fafc" : "none" }}
+                style={{ borderBottom: i < alerts.length - 1 ? "1px solid #f8fafc" : "none" }}
               >
                 <div
                   className="w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0"
@@ -694,7 +685,7 @@ function AlertsScreen({ sensitivity, setSensitivity }: { sensitivity: Sensitivit
               </div>
             );
           })}
-        </div>
+        </div>}
       </div>
     </div>
   );
@@ -931,15 +922,16 @@ function HealthScreen() {
 function DeviceScreen({
   btConnected, setBt,
   haptic, setHaptic,
-  profile, setProfile, maxDailyDose,
+  units, setUnits,
+  profile, setProfile, saveProfile, maxDailyDose,
+  battery, email, onSignOut,
 }: {
   btConnected: boolean; setBt: (v: boolean) => void;
   haptic: AlertHaptic; setHaptic: (v: AlertHaptic) => void;
-  profile: PersonalProfile; setProfile: (profile: PersonalProfile) => void; maxDailyDose: number | null;
+  profile: PersonalProfile; setProfile: (profile: PersonalProfile) => void; saveProfile: () => void; maxDailyDose: number | null;
+  units: Units; setUnits: (v: Units) => void;
+  battery: number | null; email: string; onSignOut: () => void;
 }) {
-  const [units, setUnits] = useState<"metric" | "imperial">("metric");
-  const [battery] = useState(81);
-
   const Toggle = ({ on, onToggle }: { on: boolean; onToggle: () => void }) => (
     <button
       onClick={onToggle}
@@ -980,7 +972,7 @@ function DeviceScreen({
             <p className="text-xs" style={{ color: btConnected ? "#16a34a" : "#94a3b8" }}>
               {btConnected ? "Connected · Syncing every 5 min" : "Disconnected — tap to pair"}
             </p>
-            {btConnected && (
+            {btConnected && battery !== null && (
               <div className="flex items-center gap-1.5 mt-1.5">
                 <div className="flex gap-0.5">
                   {Array.from({ length: 5 }, (_, i) => (
@@ -1052,6 +1044,7 @@ function DeviceScreen({
                   step={step}
                   value={value}
                   onChange={(event) => setProfile({ ...profile, [key]: event.target.value })}
+                  onBlur={saveProfile}
                   onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
                   className="w-16 text-right rounded-xl px-3 py-2 text-sm font-semibold outline-none"
                   style={{ background: "#f8fafc", color: "#0f172a", border: "1.5px solid #e2e8f0" }}
@@ -1123,26 +1116,49 @@ function DeviceScreen({
           ))}
         </div>
       </div>
+
+      {/* account */}
+      <div
+        className="rounded-2xl p-4 flex items-center justify-between gap-4"
+        style={{ background: "#fff", boxShadow: "0 1px 3px rgba(0,0,0,.07), 0 0 0 1px rgba(0,0,0,.05)" }}
+      >
+        <div className="min-w-0">
+          <p className="text-sm font-semibold" style={{ color: "#0f172a" }}>Account</p>
+          <p className="text-xs truncate" style={{ color: "#94a3b8" }}>{email}</p>
+        </div>
+        <button onClick={onSignOut} className="text-sm font-semibold flex-shrink-0" style={{ color: "#dc2626" }}>
+          Sign out
+        </button>
+      </div>
     </div>
   );
 }
 
 // ── Auth screens ──────────────────────────────────────────────────────────
-function AuthScreen({ onAuth }: { onAuth: (name: string, email: string) => void }) {
+function AuthScreen({ onAuth, notice }: { onAuth: () => void; notice: string }) {
   const [mode, setMode] = useState<"login" | "signup">("login");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPass, setShowPass] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(notice);
+  const [busy, setBusy] = useState(false);
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     if (!email.trim() || !password.trim()) { setError("Please fill in all fields."); return; }
     if (mode === "signup" && !name.trim()) { setError("Please enter your name."); return; }
     if (password.length < 6) { setError("Password must be at least 6 characters."); return; }
     setError("");
-    onAuth(mode === "signup" ? name.trim() : email.split("@")[0], email.trim());
+    setBusy(true);
+    try {
+      await authenticate(mode, { ...(mode === "signup" && { name: name.trim() }), email: email.trim(), password });
+      onAuth();
+    } catch (reason) {
+      setError(errorMessage(reason));
+      setBusy(false);
+    }
   }
 
   return (
@@ -1293,10 +1309,11 @@ function AuthScreen({ onAuth }: { onAuth: (name: string, email: string) => void 
 
             <button
               type="submit"
-              className="w-full py-4 rounded-2xl font-semibold text-white text-sm mt-2 transition-opacity active:opacity-80"
+              disabled={busy}
+              className="disabled:opacity-60 w-full py-4 rounded-2xl font-semibold text-white text-sm mt-2 transition-opacity active:opacity-80"
               style={{ background: "linear-gradient(135deg, #0e7490, #0891b2)" }}
             >
-              {mode === "login" ? "Sign In" : "Create Account"}
+              {busy ? "Please wait…" : mode === "login" ? "Sign In" : "Create Account"}
             </button>
           </form>
 
@@ -1350,53 +1367,89 @@ const NAV: { id: Screen; label: string; path: string }[] = [
 
 // ── Root App ───────────────────────────────────────────────────────────────
 export default function App() {
-  const [userName, setUserName] = useState<string | null>(null);
-  const [profile, setProfile] = useState<PersonalProfile>(loadPersonalProfile);
-  const [screen, setScreen] = useState<Screen>("dashboard");
-  const [pm25, setPm25] = useState(22.4);
-  const [hr, setHr] = useState(74);
-  const [cumDose, setCumDose] = useState(68.3);
-  const [btConnected, setBt] = useState(true);
-  const [sensitivity, setSensitivity] = useState<Sensitivity>("standard");
-  const [haptic, setHaptic] = useState<AlertHaptic>("vibration");
-  const tickRef = useRef(0);
-  const maxDailyDose = calculateMaxDailyDose(profile);
+  const [signedIn, setSignedIn] = useState(hasToken);
+  const [notice, setNotice] = useState("");
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
-    } catch {
-      // Keep profile edits available in memory when browser storage is unavailable.
-    }
-  }, [profile]);
-
-  useEffect(() => {
-    if (!userName) return;
-
-    const id = setInterval(() => {
-      tickRef.current++;
-      const newPm25 = Math.max(2, Math.min(140, pm25 + (Math.random() - 0.48) * 2.8));
-      const newHr = Math.max(52, Math.min(148, hr + (Math.random() - 0.5) * 3));
-      setPm25(+newPm25.toFixed(1));
-      setHr(Math.round(newHr));
-      const act = hrToActivity(newHr);
-      setCumDose((d) => +(d + doseRate(newPm25, act) / 60).toFixed(2));
-    }, 2500);
-    return () => clearInterval(id);
-  }, [userName, pm25, hr]);
-
-  if (!userName) {
-    return (
-      <AuthScreen
-        onAuth={(name, _email) => {
-          setUserName(name);
-          setScreen("dashboard");
-        }}
-      />
-    );
+  function signOut(message = "") {
+    setToken(null);
+    setNotice(message);
+    setSignedIn(false);
   }
 
-  const alertCount = ALERT_LOG.filter((a) => a.pm25 > SENSITIVITY_THRESHOLDS[sensitivity]).length;
+  useEffect(() => {
+    setSessionExpiredHandler(() => signOut("Your session has expired. Please sign in again."));
+  }, []);
+
+  if (!signedIn) return <AuthScreen notice={notice} onAuth={() => setSignedIn(true)} />;
+  return <Session onSignOut={() => signOut()} />;
+}
+
+/** Loads the signed-in user, then shows the app. */
+function Session({ onSignOut }: { onSignOut: () => void }) {
+  const [me, setMe] = useState<Me | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  function load() {
+    setError(null);
+    getMe().then(setMe, (reason) => setError(errorMessage(reason)));
+  }
+  useEffect(load, []);
+
+  if (me) return <MainApp me={me} onSignOut={onSignOut} />;
+  return (
+    <div className="min-h-screen flex justify-center items-center p-4" style={{ background: "#f1f5f9" }}>
+      <div className="w-full text-center" style={{ maxWidth: 398 }}>
+        <StatusCard message={error ?? "Loading AirGuard…"} onRetry={error ? load : undefined} />
+        {error && (
+          <button onClick={onSignOut} className="mt-4 text-sm font-semibold" style={{ color: "#64748b" }}>Sign out</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MainApp({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
+  const [screen, setScreen] = useState<Screen>("dashboard");
+  const [settings, setSettings] = useState<Settings>(me.settings);
+  const [profile, setProfile] = useState<PersonalProfile>({
+    age: String(me.profile.age),
+    outdoorHours: String(me.profile.outdoorHours),
+  });
+  const [savedProfile, setSavedProfile] = useState(profile);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const dashboard = useApi<DashboardData>("/dashboard", { pollMs: POLL_MS });
+  const current = dashboard.data?.current ?? null;
+  // Reload the battery level, history and alerts only when a new reading arrives.
+  const { data: latestMe } = useApi<Me>("/me", { refreshKey: current?.id });
+  const live = !dashboard.error && current !== null && isLive(current.recordedAt);
+  const alertCount = dashboard.data?.alertCount ?? 0;
+
+  async function saveSetting<K extends keyof Settings>(key: K, value: Settings[K]) {
+    const previous = settings[key];
+    if (value === previous) return;
+    setSettings((s) => ({ ...s, [key]: value }));
+    try {
+      await patchSettings({ [key]: value });
+      setSaveError(null);
+      dashboard.reload();
+    } catch (reason) {
+      setSettings((s) => (s[key] === value ? { ...s, [key]: previous } : s));
+      setSaveError(`Change not saved. ${errorMessage(reason)}`);
+    }
+  }
+
+  async function saveProfile() {
+    const unchanged = profile.age === savedProfile.age && profile.outdoorHours === savedProfile.outdoorHours;
+    if (unchanged || calculateMaxDailyDose(profile) === null) return;
+    try {
+      await patchProfile({ age: Number(profile.age), outdoorHours: Number(profile.outdoorHours) });
+      setSavedProfile(profile);
+      setSaveError(null);
+      dashboard.reload();
+    } catch (reason) {
+      setSaveError(`Profile not saved. ${errorMessage(reason)}`);
+    }
+  }
 
   return (
     <div className="min-h-screen flex justify-center" style={{ background: "#e2e8f0" }}>
@@ -1414,30 +1467,49 @@ export default function App() {
           </span>
           <div className="flex items-center gap-2">
             <div className="flex items-center gap-1">
-              <div className="live-dot w-1.5 h-1.5 rounded-full" style={{ background: "#16a34a" }} />
-              <span className="font-mono text-xs font-medium" style={{ color: "#16a34a" }}>LIVE</span>
+              <div className={`${live ? "live-dot " : ""}w-1.5 h-1.5 rounded-full`} style={{ background: live ? "#16a34a" : "#94a3b8" }} />
+              <span className="font-mono text-xs font-medium" style={{ color: live ? "#16a34a" : "#94a3b8" }}>
+                {live ? "LIVE" : dashboard.error ? "OFFLINE" : "NO LIVE DATA"}
+              </span>
             </div>
-            <div
+            {current && <div
               className="font-mono text-xs font-semibold px-2 py-0.5 rounded-full"
-              style={{ background: getAqi(pm25).bg, color: getAqi(pm25).color }}
+              style={{ background: getAqi(current.pm25).bg, color: getAqi(current.pm25).color }}
             >
-              {pm25.toFixed(1)} µg/m³
-            </div>
+              {current.pm25.toFixed(1)} µg/m³
+            </div>}
           </div>
         </div>
 
+        {saveError && (
+          <div role="alert" className="flex items-start justify-between gap-3 px-4 py-2.5 text-xs font-medium" style={{ background: "#fee2e2", color: "#7f1d1d" }}>
+            <span>{saveError}</span>
+            <button onClick={() => setSaveError(null)} className="font-semibold flex-shrink-0">Dismiss</button>
+          </div>
+        )}
+
         {/* screen */}
         <div className="flex-1 overflow-hidden flex flex-col">
-          {screen === "dashboard" && (
-            <Dashboard pm25={pm25} hr={hr} cumDose={cumDose} btConnected={btConnected} userName={userName ?? "there"} maxDailyDose={maxDailyDose ?? 0} />
-          )}
-          {screen === "history" && <HistoryScreen />}
+          {screen === "dashboard" && (dashboard.data ? (
+            <Dashboard data={dashboard.data} btConnected={settings.btConnected} userName={me.user.name} />
+          ) : (
+            <div className="p-4">
+              <StatusCard message={dashboard.error ?? "Loading…"} onRetry={dashboard.error ? dashboard.reload : undefined} />
+            </div>
+          ))}
+          {screen === "history" && <HistoryScreen refreshKey={current?.id} />}
           {screen === "alerts" && (
-            <AlertsScreen sensitivity={sensitivity} setSensitivity={setSensitivity} />
+            <AlertsScreen sensitivity={settings.sensitivity} setSensitivity={(v) => saveSetting("sensitivity", v)} refreshKey={current?.id} />
           )}
           {screen === "health" && <HealthScreen />}
           {screen === "device" && (
-            <DeviceScreen btConnected={btConnected} setBt={setBt} haptic={haptic} setHaptic={setHaptic} profile={profile} setProfile={setProfile} maxDailyDose={maxDailyDose} />
+            <DeviceScreen
+              btConnected={settings.btConnected} setBt={(v) => saveSetting("btConnected", v)}
+              haptic={settings.haptic} setHaptic={(v) => saveSetting("haptic", v)}
+              units={settings.units} setUnits={(v) => saveSetting("units", v)}
+              profile={profile} setProfile={setProfile} saveProfile={saveProfile} maxDailyDose={calculateMaxDailyDose(profile)}
+              battery={(latestMe ?? me).device.battery} email={me.user.email} onSignOut={onSignOut}
+            />
           )}
         </div>
 
@@ -1480,7 +1552,7 @@ export default function App() {
                     className="absolute top-0 right-2 w-4 h-4 rounded-full flex items-center justify-center"
                     style={{ background: "#dc2626" }}
                   >
-                    <span className="text-white font-bold" style={{ fontSize: 9 }}>{alertCount}</span>
+                    <span className="text-white font-bold" style={{ fontSize: 9 }}>{alertCount > 99 ? "99+" : alertCount}</span>
                   </div>
                 )}
               </button>
